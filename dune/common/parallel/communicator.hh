@@ -2270,9 +2270,16 @@ namespace Dune
   void* BufferlessCommunicator::directTarget(Data& data, std::size_t first, std::size_t n)
   {
     typedef typename CommPolicy<Data>::IndexedType Type;
+    // The address of an entry can only be taken if operator[] returns a real reference to
+    // an object of type Type (not a proxy/temporary, as std::vector<bool> does).
+    typedef decltype(std::declval<Data&>()[std::size_t(0)]) EntryRef;
+    constexpr bool addressable =
+      std::is_lvalue_reference<EntryRef>::value
+      && std::is_same<std::remove_cv_t<std::remove_reference_t<EntryRef> >, Type>::value;
     if constexpr (IsCopy<GatherScatter>::value
                   && std::is_same<SizeOne, typename CommPolicy<Data>::IndexedTypeFlag>::value
-                  && std::is_trivially_copyable<Type>::value) {
+                  && std::is_trivially_copyable<Type>::value
+                  && addressable) {
       if(n == 0)
         return nullptr;
       char* a = reinterpret_cast<char*>(&data[first]);
