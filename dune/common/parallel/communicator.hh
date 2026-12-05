@@ -13,6 +13,7 @@
 #include <map>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <mpi.h>
 
@@ -1525,13 +1526,20 @@ namespace Dune
   }
 
   /**
-   * @brief A communicator that uses buffers to gather and scatter
-   * the data to be send or received.
+   * @brief A communicator that avoids the receive buffer whenever possible.
    *
-   * Before the data is sent it is copied to a consecutive buffer and
-   * then that buffer is sent.
-   * The data is received in another buffer and then copied to the actual
-   * position.
+   * Hybrid strategy (the interface is identical to BufferedCommunicator):
+   * - Send side: values are gathered into a consecutive send buffer (as in
+   *   BufferedCommunicator).
+   * - Receive side: if for a neighbour the receive indices are consecutive
+   *   (i, i+1, ..., i+n-1), the data container stores them consecutively in
+   *   memory, the GatherScatter is a pure copy (see IsCopy below) and the
+   *   data has one value per index, MPI_Irecv writes directly into the
+   *   container and no scatter is done for that neighbour.
+   * - Otherwise that neighbour falls back to the buffered receive + scatter.
+   *
+   * The decision is taken per neighbour and per call, so the results are
+   * always the same as with BufferedCommunicator.
    */
   class BufferlessCommunicator
   {
@@ -1679,6 +1687,13 @@ namespace Dune
      */
     template<class GatherScatter, class Data>
     void backward(Data& data);
+
+    /** @brief Number of neighbour receives that went directly into the data container (all calls since build/resetStatistics). */
+    std::size_t directReceives() const { return directReceives_; }
+    /** @brief Number of neighbour receives that used the buffered fallback. */
+    std::size_t bufferedReceives() const { return bufferedReceives_; }
+    /** @brief Reset the two counters above. */
+    void resetStatistics() { directReceives_ = 0; bufferedReceives_ = 0; }
 
     /**
      * @brief Free the allocated memory (i.e. buffers and message information.
@@ -1958,6 +1973,50 @@ namespace Dune
     MPI_Comm communicator_;
 
     /**
+     * @brief Trait telling whether a GatherScatter policy is a pure copy
+     * (scatter is plain assignment, gather returns the stored value).
+     *
+     * Only for such policies may a receive go straight into the destination
+     * container. A policy opts in by declaring
+     * \code static constexpr bool isCopy = true; \endcode
+     * Policies that accumulate (+=), convert or filter must NOT declare it.
+     */
+    template<class GS, class = void>
+    struct IsCopy : std::false_type {};
+
+    template<class GS>
+    struct IsCopy<GS, std::void_t<decltype(GS::isCopy)> >
+      : std::integral_constant<bool, static_cast<bool>(GS::isCopy)> {};
+
+    template<class T>
+    struct IsCopy<CopyGatherScatter<T> > : std::true_type {};
+
+    /**
+     * @brief Per neighbour: are the receive indices consecutive?
+     * Index 0: forward receive list (interface.second), index 1: backward
+     * receive list (interface.first). first_ is the first index of the run.
+     */
+    struct ContiguousRecv
+    {
+      bool ok_[2] = {false, false};
+      std::size_t first_[2] = {0, 0};
+    };
+    std::map<int, ContiguousRecv> contiguous_;
+
+    std::size_t directReceives_ = 0;
+    std::size_t bufferedReceives_ = 0;
+
+    /** @brief Fill contiguous_ from interfaces_ (index information only). */
+    void analyzeContiguity();
+
+    /**
+     * @brief Address of the first of n entries starting at index first if
+     * they are stored consecutively, nullptr otherwise.
+     */
+    template<class GatherScatter, class Data>
+    static void* directTarget(Data& data, std::size_t first, std::size_t n);
+
+    /**
      * @brief Send and receive Data.
      */
     template<class GatherScatter, bool FORWARD, class Data>
@@ -2009,6 +2068,7 @@ namespace Dune
 
     buffers_[0] = new char[bufferSize_[0]];
     buffers_[1] = new char[bufferSize_[1]];
+    analyzeContiguity();
   }
 
   template<class Data, class Interface>
@@ -2044,11 +2104,51 @@ namespace Dune
     // allocate the buffers
     buffers_[0] = new char[bufferSize_[0]];
     buffers_[1] = new char[bufferSize_[1]];
+    analyzeContiguity();
+  }
+
+  inline void BufferlessCommunicator::analyzeContiguity()
+  {
+    contiguous_.clear();
+    for(const auto& entry : interfaces_) {
+      ContiguousRecv c;
+      const InterfaceInformation* lists[2] = { &entry.second.second, &entry.second.first };
+      for(int d = 0; d < 2; ++d) {
+        const InterfaceInformation& l = *lists[d];
+        if(l.size() == 0)
+          continue;
+        bool ok = true;
+        for(std::size_t k = 1; k < l.size() && ok; ++k)
+          ok = (l[k] == l[0] + k);
+        c.ok_[d] = ok;
+        c.first_[d] = l[0];
+      }
+      contiguous_.insert(std::make_pair(entry.first, c));
+    }
+  }
+
+  template<class GatherScatter, class Data>
+  void* BufferlessCommunicator::directTarget(Data& data, std::size_t first, std::size_t n)
+  {
+    typedef typename CommPolicy<Data>::IndexedType Type;
+    if constexpr (IsCopy<GatherScatter>::value
+                  && std::is_same<SizeOne, typename CommPolicy<Data>::IndexedTypeFlag>::value
+                  && std::is_trivially_copyable<Type>::value) {
+      if(n == 0)
+        return nullptr;
+      char* a = reinterpret_cast<char*>(&data[first]);
+      char* b = reinterpret_cast<char*>(&data[first + n - 1]);
+      // consecutive in memory?
+      if(static_cast<std::size_t>(b - a) == (n - 1) * sizeof(Type))
+        return a;
+    }
+    return nullptr;
   }
 
   inline void BufferlessCommunicator::free()
   {
     messageInformation_.clear();
+    contiguous_.clear();
     if(buffers_[0])
       delete[] buffers_[0];
 
@@ -2264,32 +2364,35 @@ namespace Dune
     size_t i=0;
     int* processMap = new int[messageInformation_.size()];
 
+    // direct[i] != 0: neighbour i is received straight into dest (no scatter)
+    std::vector<char> direct(messageInformation_.size(), 0);
+    constexpr int dir = FORWARD ? 0 : 1;
+
     for(const_iterator info = messageInformation_.begin(); info != end; ++info, ++i) {
       processMap[i]=info->first;
-      if(FORWARD) {
-        assert(info->second.second.start_*sizeof(typename CommPolicy<Data>::IndexedType)+info->second.second.size_ <= recvBufferSize );
-        Dune::dvverb<<rank<<": receiving "<<info->second.second.size_<<" from "<<info->first<<std::endl;
-        if(info->second.second.size_) {
-          MPI_Irecv(recvBuffer+info->second.second.start_, info->second.second.size_,
-                    MPI_BYTE, info->first, commTag_, communicator_,
-                    recvRequests+i);
-          numberOfRealRecvRequests += 1;
+      const MessageInformation& rinfo = FORWARD ? info->second.second : info->second.first;
+      assert(rinfo.start_*sizeof(typename CommPolicy<Data>::IndexedType)+rinfo.size_ <= recvBufferSize );
+      Dune::dvverb<<rank<<": receiving "<<rinfo.size_<<" from "<<info->first<<std::endl;
+      if(rinfo.size_) {
+        void* target = nullptr;
+        const auto c = contiguous_.find(info->first);
+        if(c != contiguous_.end() && c->second.ok_[dir])
+          target = directTarget<GatherScatter>(dest, c->second.first_[dir],
+                                               rinfo.size_ / sizeof(Type));
+        if(target) {
+          direct[i] = 1;
+          ++directReceives_;
+          MPI_Irecv(target, rinfo.size_, MPI_BYTE, info->first, commTag_,
+                    communicator_, recvRequests+i);
         } else {
-          // Nothing to receive -> set request to inactive
-          recvRequests[i]=MPI_REQUEST_NULL;
+          ++bufferedReceives_;
+          MPI_Irecv(recvBuffer+rinfo.start_, rinfo.size_, MPI_BYTE, info->first,
+                    commTag_, communicator_, recvRequests+i);
         }
-      }else{
-        assert(info->second.first.start_*sizeof(typename CommPolicy<Data>::IndexedType)+info->second.first.size_ <= recvBufferSize );
-        Dune::dvverb<<rank<<": receiving "<<info->second.first.size_<<" to "<<info->first<<std::endl;
-        if(info->second.first.size_) {
-          MPI_Irecv(recvBuffer+info->second.first.start_, info->second.first.size_,
-                    MPI_BYTE, info->first, commTag_, communicator_,
-                    recvRequests+i);
-          numberOfRealRecvRequests += 1;
-        } else {
-          // Nothing to receive -> set request to inactive
-          recvRequests[i]=MPI_REQUEST_NULL;
-        }
+        numberOfRealRecvRequests += 1;
+      } else {
+        // Nothing to receive -> set request to inactive
+        recvRequests[i]=MPI_REQUEST_NULL;
       }
     }
 
@@ -2332,6 +2435,8 @@ namespace Dune
       assert(finished != MPI_UNDEFINED);
 
       if(status.MPI_ERROR==MPI_SUCCESS) {
+        if(direct[finished])
+          continue;   // data already in place
         int& proc = processMap[finished];
         typename InformationMap::const_iterator infoIter = messageInformation_.find(proc);
         assert(infoIter != messageInformation_.end());
@@ -2341,7 +2446,8 @@ namespace Dune
 
         MessageScatterer<Data,GatherScatter,FORWARD,Flag>() (interfaces_, dest, recvBuffer+info.start_, proc);
       }else{
-        std::cerr<<rank<<": MPI_Error occurred while receiving message from "<<processMap[finished]<<std::endl;
+        std::cerr<<rank<<": MPI_Error occurred while receiving message from "
+                 <<(finished != MPI_UNDEFINED ? processMap[finished] : -1)<<std::endl;
         //success=0;
       }
     }
@@ -2351,7 +2457,7 @@ namespace Dune
     // Wait for completion of sends
     for(i=0; i< messageInformation_.size(); i++)
       if(MPI_SUCCESS!=MPI_Wait(sendRequests+i, &recvStatus)) {
-        std::cerr<<rank<<": MPI_Error occurred while sending message to "<<processMap[finished]<<std::endl;
+        std::cerr<<rank<<": MPI_Error occurred while sending message to "<<processMap[i]<<std::endl;
         //success=0;
       }
     /*
