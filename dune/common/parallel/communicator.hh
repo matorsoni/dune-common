@@ -14,6 +14,11 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <string>
+#include <cstdio>
+#include <cstdlib>
+#include <execinfo.h>
+#include <dlfcn.h>
 
 #include <mpi.h>
 
@@ -24,6 +29,116 @@
 
 namespace Dune
 {
+  /**
+   * @brief Optional lightweight profiler for the communicators.
+   *
+   * Enabled with the environment variable DUNE_COMM_PROFILE=1 (timers) or =2
+   * (timers + call-site attribution done by the users of the class). Each rank
+   * writes commprofile.<rank>.txt at exit. Costs one MPI_Wtime pair per phase
+   * when enabled and a single predictable branch when disabled.
+   */
+  struct CommProfile
+  {
+    struct Acc
+    {
+      std::size_t calls = 0, builds = 0, direct = 0, fallback = 0;
+      double build = 0, gather = 0, post = 0, wait = 0, scatter = 0, sendWait = 0, free = 0, total = 0;
+    };
+    struct Named { std::size_t calls = 0; double time = 0; };
+    struct Site  { std::size_t calls = 0; double time = 0; std::vector<void*> frames; };
+
+    static int level() { static const int l = init(); return l; }
+    static bool enabled() { return level() > 0; }
+    static Acc& buffered()   { static Acc a; return a; }
+    static Acc& bufferless() { static Acc a; return a; }
+    static std::map<std::string, Named>& named() { static std::map<std::string, Named> m; return m; }
+    static std::map<std::string, Site>& sites() { static std::map<std::string, Site> m; return m; }
+
+    /** Adds the elapsed time to acc on destruction. */
+    class Scope
+    {
+    public:
+      explicit Scope(double& acc) : acc_(acc), on_(enabled()), t0_(on_ ? MPI_Wtime() : 0.0) {}
+      ~Scope() { if(on_) acc_ += MPI_Wtime() - t0_; }
+    private:
+      double& acc_; bool on_; double t0_;
+    };
+
+    /** Times a named region (e.g. one istl operation) and, with level 2, records its call site. */
+    class NamedScope
+    {
+    public:
+      explicit NamedScope(const char* name) : on_(enabled()), name_(name), t0_(on_ ? MPI_Wtime() : 0.0)
+      {
+        if(on_ && level() >= 2)
+          nframes_ = backtrace(frames_, 8);
+      }
+      ~NamedScope()
+      {
+        if(!on_) return;
+        const double dt = MPI_Wtime() - t0_;
+        Named& n = named()[name_]; n.calls++; n.time += dt;
+        if(nframes_ > 0) {
+          std::string key(name_);   // key: the raw return addresses of the call stack
+          char tmp[32];
+          for(int i = 0; i < nframes_; ++i) { std::snprintf(tmp, sizeof tmp, "|%p", frames_[i]); key += tmp; }
+          Site& st = sites()[key];
+          if(st.frames.empty()) st.frames.assign(frames_, frames_ + nframes_);
+          st.calls++; st.time += dt;
+        }
+      }
+    private:
+      bool on_; const char* name_; double t0_; void* frames_[8]; int nframes_ = 0;
+    };
+
+  private:
+    static int& rankStore() { static int r = 0; return r; }
+    static int init()
+    {
+      const char* e = std::getenv("DUNE_COMM_PROFILE");
+      int l = e ? std::atoi(e) : 0;
+      if(l > 0) {
+        MPI_Comm_rank(MPI_COMM_WORLD, &rankStore());
+        // construct every static the report uses BEFORE registering the handler,
+        // so they are destroyed after it runs (reverse order of construction)
+        buffered(); bufferless(); named(); sites();
+        std::atexit(&CommProfile::report);
+      }
+      return l;
+    }
+    static void printAcc(std::FILE* f, const char* label, const Acc& a)
+    {
+      if(a.calls == 0 && a.builds == 0) return;
+      std::fprintf(f, "%s calls=%zu builds=%zu directRecv=%zu fallbackRecv=%zu\n", label, a.calls, a.builds, a.direct, a.fallback);
+      std::fprintf(f, "%s build=%.6f gather=%.6f post=%.6f wait=%.6f scatter=%.6f sendWait=%.6f free=%.6f sendRecvTotal=%.6f\n",
+                   label, a.build, a.gather, a.post, a.wait, a.scatter, a.sendWait, a.free, a.total);
+    }
+    static void report()
+    {
+      char fname[64];
+      std::snprintf(fname, sizeof fname, "commprofile.%d.txt", rankStore());
+      std::FILE* f = std::fopen(fname, "w");
+      if(!f) return;
+      printAcc(f, "buffered", buffered());
+      printAcc(f, "bufferless", bufferless());
+      for(const auto& n : named())
+        std::fprintf(f, "named %s calls=%zu time=%.6f\n", n.first.c_str(), n.second.calls, n.second.time);
+      for(const auto& s : sites()) {
+        const std::string name = s.first.substr(0, s.first.find('|'));
+        std::fprintf(f, "site %s calls=%zu time=%.6f frames", name.c_str(), s.second.calls, s.second.time);
+        for(void* p : s.second.frames) {
+          Dl_info info;
+          if(dladdr(p, &info) && info.dli_fbase)
+            std::fprintf(f, " %s+0x%lx", info.dli_fname, (unsigned long)((char*)p - (char*)info.dli_fbase));
+          else
+            std::fprintf(f, " ?+%p", p);
+        }
+        std::fprintf(f, "\n");
+      }
+      std::fclose(f);
+    }
+  };
+
   /** @defgroup Common_Parallel Parallel Computing based on Indexsets
    * @ingroup ParallelCommunication
    * @brief Provides classes for syncing distributed indexed
@@ -1135,6 +1250,8 @@ namespace Dune
   typename std::enable_if<std::is_same<SizeOne, typename CommPolicy<Data>::IndexedTypeFlag>::value, void>::type
   BufferedCommunicator::build(const Interface& interface)
   {
+    CommProfile::Scope buildScope(CommProfile::buffered().build);
+    if(CommProfile::enabled()) ++CommProfile::buffered().builds;
     interfaces_=interface.interfaces();
     communicator_=interface.communicator();
     typedef typename std::map<int,std::pair<InterfaceInformation,InterfaceInformation> >
@@ -1172,6 +1289,8 @@ namespace Dune
   template<class Data, class Interface>
   void BufferedCommunicator::build(const Data& source, const Data& dest, const Interface& interface)
   {
+    CommProfile::Scope buildScope(CommProfile::buffered().build);
+    if(CommProfile::enabled()) ++CommProfile::buffered().builds;
 
     interfaces_=interface.interfaces();
     communicator_=interface.communicator();
@@ -1206,6 +1325,7 @@ namespace Dune
 
   inline void BufferedCommunicator::free()
   {
+    CommProfile::Scope freeScope(CommProfile::buffered().free);
     messageInformation_.clear();
     if(buffers_[0])
       delete[] buffers_[0];
@@ -1383,6 +1503,10 @@ namespace Dune
 
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_rank(MPI_COMM_WORLD,&lrank);
+    CommProfile::Acc& prof = CommProfile::buffered();
+    const bool profOn = CommProfile::enabled();
+    const double tStart = profOn ? MPI_Wtime() : 0.0;
+    double tScatter = 0.0;
 
     typedef typename CommPolicy<Data>::IndexedType Type;
     Type *sendBuffer, *recvBuffer;
@@ -1408,7 +1532,11 @@ namespace Dune
     }
     typedef typename CommPolicy<Data>::IndexedTypeFlag Flag;
 
-    MessageGatherer<Data,GatherScatter,FORWARD,Flag>() (interfaces_, source, sendBuffer, sendBufferSize);
+    {
+      CommProfile::Scope gatherScope(prof.gather);
+      MessageGatherer<Data,GatherScatter,FORWARD,Flag>() (interfaces_, source, sendBuffer, sendBufferSize);
+    }
+    const double tPost0 = profOn ? MPI_Wtime() : 0.0;
 
     MPI_Request* sendRequests = new MPI_Request[messageInformation_.size()];
     MPI_Request* recvRequests = new MPI_Request[messageInformation_.size()];
@@ -1477,6 +1605,8 @@ namespace Dune
           sendRequests[i]=MPI_REQUEST_NULL;
       }
 
+    const double tWait0 = profOn ? MPI_Wtime() : 0.0;
+    if(profOn) prof.post += tWait0 - tPost0;
     // Wait for completion of receive and immediately start scatter
     i=0;
     //int success = 1;
@@ -1497,7 +1627,9 @@ namespace Dune
         MessageInformation info = (FORWARD) ? infoIter->second.second : infoIter->second.first;
         assert(info.start_+info.size_ <= recvBufferSize);
 
+        const double tS0 = profOn ? MPI_Wtime() : 0.0;
         MessageScatterer<Data,GatherScatter,FORWARD,Flag>() (interfaces_, dest, recvBuffer+info.start_, proc);
+        if(profOn) tScatter += MPI_Wtime() - tS0;
       }else{
         std::cerr<<rank<<": MPI_Error occurred while receiving message from "<<processMap[finished]<<std::endl;
         //success=0;
@@ -1505,6 +1637,8 @@ namespace Dune
     }
 
     MPI_Status recvStatus;
+    const double tSend0 = profOn ? MPI_Wtime() : 0.0;
+    if(profOn) { prof.scatter += tScatter; prof.wait += (tSend0 - tWait0) - tScatter; }
 
     // Wait for completion of sends
     for(i=0; i< messageInformation_.size(); i++)
@@ -1519,6 +1653,7 @@ namespace Dune
        if(!globalSuccess)
        DUNE_THROW(CommunicationError, "A communication error occurred!");
      */
+    if(profOn) { const double t = MPI_Wtime(); prof.sendWait += t - tSend0; prof.total += t - tStart; ++prof.calls; }
     delete[] processMap;
     delete[] sendRequests;
     delete[] recvRequests;
@@ -2036,6 +2171,8 @@ namespace Dune
   typename std::enable_if<std::is_same<SizeOne, typename CommPolicy<Data>::IndexedTypeFlag>::value, void>::type
   BufferlessCommunicator::build(const Interface& interface)
   {
+    CommProfile::Scope buildScope(CommProfile::bufferless().build);
+    if(CommProfile::enabled()) ++CommProfile::bufferless().builds;
     interfaces_=interface.interfaces();
     communicator_=interface.communicator();
     typedef typename std::map<int,std::pair<InterfaceInformation,InterfaceInformation> >
@@ -2074,6 +2211,8 @@ namespace Dune
   template<class Data, class Interface>
   void BufferlessCommunicator::build(const Data& source, const Data& dest, const Interface& interface)
   {
+    CommProfile::Scope buildScope(CommProfile::bufferless().build);
+    if(CommProfile::enabled()) ++CommProfile::bufferless().builds;
 
     interfaces_=interface.interfaces();
     communicator_=interface.communicator();
@@ -2147,6 +2286,7 @@ namespace Dune
 
   inline void BufferlessCommunicator::free()
   {
+    CommProfile::Scope freeScope(CommProfile::bufferless().free);
     messageInformation_.clear();
     contiguous_.clear();
     if(buffers_[0])
@@ -2325,6 +2465,10 @@ namespace Dune
 
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_rank(MPI_COMM_WORLD,&lrank);
+    CommProfile::Acc& prof = CommProfile::bufferless();
+    const bool profOn = CommProfile::enabled();
+    const double tStart = profOn ? MPI_Wtime() : 0.0;
+    double tScatter = 0.0;
 
     typedef typename CommPolicy<Data>::IndexedType Type;
     Type *sendBuffer, *recvBuffer;
@@ -2350,7 +2494,11 @@ namespace Dune
     }
     typedef typename CommPolicy<Data>::IndexedTypeFlag Flag;
 
-    MessageGatherer<Data,GatherScatter,FORWARD,Flag>() (interfaces_, source, sendBuffer, sendBufferSize);
+    {
+      CommProfile::Scope gatherScope(prof.gather);
+      MessageGatherer<Data,GatherScatter,FORWARD,Flag>() (interfaces_, source, sendBuffer, sendBufferSize);
+    }
+    const double tPost0 = profOn ? MPI_Wtime() : 0.0;
 
     MPI_Request* sendRequests = new MPI_Request[messageInformation_.size()];
     MPI_Request* recvRequests = new MPI_Request[messageInformation_.size()];
@@ -2381,11 +2529,11 @@ namespace Dune
                                                rinfo.size_ / sizeof(Type));
         if(target) {
           direct[i] = 1;
-          ++directReceives_;
+          ++directReceives_; if(profOn) ++prof.direct;
           MPI_Irecv(target, rinfo.size_, MPI_BYTE, info->first, commTag_,
                     communicator_, recvRequests+i);
         } else {
-          ++bufferedReceives_;
+          ++bufferedReceives_; if(profOn) ++prof.fallback;
           MPI_Irecv(recvBuffer+rinfo.start_, rinfo.size_, MPI_BYTE, info->first,
                     commTag_, communicator_, recvRequests+i);
         }
@@ -2422,6 +2570,8 @@ namespace Dune
           sendRequests[i]=MPI_REQUEST_NULL;
       }
 
+    const double tWait0 = profOn ? MPI_Wtime() : 0.0;
+    if(profOn) prof.post += tWait0 - tPost0;
     // Wait for completion of receive and immediately start scatter
     i=0;
     //int success = 1;
@@ -2444,7 +2594,9 @@ namespace Dune
         MessageInformation info = (FORWARD) ? infoIter->second.second : infoIter->second.first;
         assert(info.start_+info.size_ <= recvBufferSize);
 
+        const double tS0 = profOn ? MPI_Wtime() : 0.0;
         MessageScatterer<Data,GatherScatter,FORWARD,Flag>() (interfaces_, dest, recvBuffer+info.start_, proc);
+        if(profOn) tScatter += MPI_Wtime() - tS0;
       }else{
         std::cerr<<rank<<": MPI_Error occurred while receiving message from "
                  <<(finished != MPI_UNDEFINED ? processMap[finished] : -1)<<std::endl;
@@ -2453,6 +2605,8 @@ namespace Dune
     }
 
     MPI_Status recvStatus;
+    const double tSend0 = profOn ? MPI_Wtime() : 0.0;
+    if(profOn) { prof.scatter += tScatter; prof.wait += (tSend0 - tWait0) - tScatter; }
 
     // Wait for completion of sends
     for(i=0; i< messageInformation_.size(); i++)
@@ -2467,6 +2621,7 @@ namespace Dune
        if(!globalSuccess)
        DUNE_THROW(CommunicationError, "A communication error occurred!");
      */
+    if(profOn) { const double t = MPI_Wtime(); prof.sendWait += t - tSend0; prof.total += t - tStart; ++prof.calls; }
     delete[] processMap;
     delete[] sendRequests;
     delete[] recvRequests;
